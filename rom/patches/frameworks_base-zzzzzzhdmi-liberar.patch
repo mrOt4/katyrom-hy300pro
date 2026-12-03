@@ -1,0 +1,14 @@
+--- a/media/java/android/media/tv/TvInputService.java
++++ b/media/java/android/media/tv/TvInputService.java
+@@ -1254,6 +1254,11 @@ public abstract class TvInputService extends Service {
+          * session.
+          */
+         void release() {
++            // HY300: if the client died, setSurface(null) never came; the factory HDMI service
++            // only stops its capture from onSetSurface(null).
++            if (mSurface != null) {
++                onSetSurface(null);
++            }
+             onRelease();
+             if (mSurface != null) {
+                 mSurface.release();

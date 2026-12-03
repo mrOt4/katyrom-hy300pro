@@ -1,0 +1,244 @@
+--- a/libs/renderengine/include/renderengine/DisplaySettings.h	2026-11-26 16:40:12.080684440 +0100
++++ b/libs/renderengine/include/renderengine/DisplaySettings.h	2026-11-26 16:40:12.081112036 +0100
+@@ -24,9 +24,16 @@
+ #include <ui/Region.h>
+ #include <ui/Transform.h>
+ 
++#include <array>
++
+ namespace android {
+ namespace renderengine {
+ 
++// HY300: correccion de trapecio. Desplazamiento hacia dentro de cada esquina como
++// fraccion del ancho (x) o alto (y), en el orden ltx, lty, rtx, rty, lbx, lby, rbx, rby.
++// Todo a cero = sin correccion.
++using Keystone = std::array<float, 8>;
++
+ // DisplaySettings contains the settings that are applicable when drawing all
+ // layers for a given display.
+ struct DisplaySettings {
+@@ -63,13 +70,17 @@
+ 
+     // SDR white point, -1f if unknown
+     float sdrWhitePointNits = -1.f;
++
++    // HY300: trapecio aplicado a todo lo que se dibuja en este display.
++    Keystone keystone{};
+ };
+ 
+ static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings& rhs) {
+     return lhs.physicalDisplay == rhs.physicalDisplay && lhs.clip == rhs.clip &&
+             lhs.maxLuminance == rhs.maxLuminance && lhs.outputDataspace == rhs.outputDataspace &&
+             lhs.colorTransform == rhs.colorTransform &&
+-            lhs.clearRegion.hasSameRects(rhs.clearRegion) && lhs.orientation == rhs.orientation;
++            lhs.clearRegion.hasSameRects(rhs.clearRegion) && lhs.orientation == rhs.orientation &&
++            lhs.keystone == rhs.keystone;
+ }
+ 
+ // Defining PrintTo helps with Google Tests.
+@@ -86,6 +97,9 @@
+     *os << "\n    .clearRegion = ";
+     PrintTo(settings.clearRegion, os);
+     *os << "\n    .orientation = " << settings.orientation;
++    *os << "\n    .keystone = {";
++    for (float v : settings.keystone) *os << v << " ";
++    *os << "}";
+     *os << "\n}";
+ }
+ 
+--- a/libs/renderengine/skia/SkiaGLRenderEngine.cpp	2026-11-26 16:40:12.096346850 +0100
++++ b/libs/renderengine/skia/SkiaGLRenderEngine.cpp	2026-11-26 16:40:12.096526756 +0100
+@@ -657,6 +657,27 @@
+     return shader;
+ }
+ 
++// HY300: homografia que lleva el rectangulo de salida al cuadrilatero del trapecio.
++static bool getKeystoneMatrix(const DisplaySettings& display, SkMatrix* outMatrix) {
++    const auto& k = display.keystone;
++    if (k == Keystone{}) {
++        return false;
++    }
++    const SkScalar l = display.physicalDisplay.left;
++    const SkScalar t = display.physicalDisplay.top;
++    const SkScalar r = display.physicalDisplay.right;
++    const SkScalar b = display.physicalDisplay.bottom;
++    const SkScalar w = r - l;
++    const SkScalar h = b - t;
++    // en orden ciclico: arriba-izquierda, arriba-derecha, abajo-derecha, abajo-izquierda
++    const SkPoint src[4] = {{l, t}, {r, t}, {r, b}, {l, b}};
++    const SkPoint dst[4] = {{l + k[0] * w, t + k[1] * h},
++                            {r - k[2] * w, t + k[3] * h},
++                            {r - k[6] * w, b - k[7] * h},
++                            {l + k[4] * w, b - k[5] * h}};
++    return outMatrix->setPolyToPoly(src, dst, 4);
++}
++
+ void SkiaGLRenderEngine::initCanvas(SkCanvas* canvas, const DisplaySettings& display) {
+     if (CC_UNLIKELY(mCapture->isCaptureRunning())) {
+         // Record display settings when capture is running.
+@@ -671,7 +692,15 @@
+     // Some displays don't start at 0,0 for example when we're mirroring the screen. Also, virtual
+     // displays might have different scaling when compared to the physical screen.
+ 
+-    canvas->clipRect(getSkRect(display.physicalDisplay));
++    // HY300: el trapecio se aplica antes que el resto de transformaciones (espacio de
++    // salida); el recorte con suavizado deja limpio el borde del cuadrilatero.
++    SkMatrix keystone;
++    const bool warp = getKeystoneMatrix(display, &keystone);
++    if (warp) {
++        canvas->concat(keystone);
++    }
++
++    canvas->clipRect(getSkRect(display.physicalDisplay), warp /* antialias */);
+     canvas->translate(display.physicalDisplay.left, display.physicalDisplay.top);
+ 
+     const auto clipWidth = display.clip.width();
+@@ -818,8 +847,13 @@
+ 
+     AutoSaveRestore surfaceAutoSaveRestore(canvas);
+     // Clear the entire canvas with a transparent black to prevent ghost images.
+-    canvas->clear(SK_ColorTRANSPARENT);
++    // HY300: con trapecio, lo que queda fuera del cuadrilatero es negro opaco.
++    const bool keystoneActive = display.keystone != Keystone{};
++    canvas->clear(keystoneActive ? SK_ColorBLACK : SK_ColorTRANSPARENT);
+     initCanvas(canvas, display);
++    if (keystoneActive) {
++        canvas->clear(SK_ColorTRANSPARENT);
++    }
+ 
+     // TODO: clearRegion was required for SurfaceView when a buffer is not yet available but the
+     // view is still on-screen. The clear region could be re-specified as a black color layer,
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputCompositionState.h	2026-11-26 16:40:12.100176293 +0100
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputCompositionState.h	2026-11-26 16:40:12.100296133 +0100
+@@ -32,6 +32,7 @@
+ #pragma clang diagnostic pop // ignored "-Wconversion -Wextra"
+ 
+ #include <compositionengine/ProjectionSpace.h>
++#include <renderengine/DisplaySettings.h>
+ #include <ui/Rect.h>
+ #include <ui/Region.h>
+ #include <ui/Transform.h>
+@@ -129,6 +130,9 @@
+     // SDR white point
+     float sdrWhitePointNits{-1.f};
+ 
++    // HY300: correccion de trapecio de este output (todo a cero = desactivada)
++    renderengine::Keystone keystone{};
++
+     // Debugging
+     void dump(std::string& result) const;
+ };
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp	2026-11-26 16:40:12.104205838 +0100
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp	2026-11-26 16:40:12.104352348 +0100
+@@ -703,10 +703,21 @@
+     mLayerRequestingBackgroundBlur = findLayerRequestingBackgroundComposition();
+     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr;
+ 
++    // HY300: con trapecio todo tiene que pasar por la GPU, salvo lo que no puede
++    // (sideband, contenido protegido), que se queda en su plano sin deformar.
++    const bool keystone = getState().keystone != renderengine::Keystone{};
++
+     for (auto* layer : getOutputLayersOrderedByZ()) {
++        bool warp = false;
++        if (keystone) {
++            const auto* feState = layer->getLayerFE().getCompositionState();
++            warp = feState && !feState->hasProtectedContent &&
++                    feState->compositionType !=
++                            decltype(feState->compositionType)::SIDEBAND;
++        }
+         layer->updateCompositionState(refreshArgs.updatingGeometryThisFrame,
+                                       refreshArgs.devOptForceClientComposition ||
+-                                              forceClientComposition,
++                                              forceClientComposition || warp,
+                                       refreshArgs.internalDisplayRotationFlags);
+ 
+         if (mLayerRequestingBackgroundBlur == layer) {
+@@ -1072,6 +1083,7 @@
+             ? outputState.displayBrightnessNits
+             : mDisplayColorProfile->getHdrCapabilities().getDesiredMaxLuminance();
+     clientCompositionDisplay.sdrWhitePointNits = outputState.sdrWhitePointNits;
++    clientCompositionDisplay.keystone = outputState.keystone;
+ 
+     // Compute the global color transform matrix.
+     if (!outputState.usesDeviceComposition && !getSkipColorTransform()) {
+--- a/services/surfaceflinger/SurfaceFlinger.h	2026-11-26 16:40:12.106635818 +0100
++++ b/services/surfaceflinger/SurfaceFlinger.h	2026-11-26 16:40:12.106791174 +0100
+@@ -35,6 +35,7 @@
+ #include <gui/OccupancyTracker.h>
+ #include <layerproto/LayerProtoHeader.h>
+ #include <math/mat4.h>
++#include <renderengine/DisplaySettings.h>
+ #include <renderengine/LayerSettings.h>
+ #include <serviceutils/PriorityDumper.h>
+ #include <system/graphics.h>
+@@ -1279,6 +1280,11 @@
+     bool mForceTransactionDisplayChange = false;
+ 
+     bool mGeometryInvalid = false;
++
++    // HY300: trapecio leido de persist.display.keystone_*; true si ha cambiado.
++    bool updateKeystone();
++    renderengine::Keystone mKeystone{};
++    uint32_t mKeystonePropertySerial = UINT32_MAX;
+     bool mAnimCompositionPending = false;
+ 
+     // Tracks layers that have pending frames which are candidates for being
+--- a/services/surfaceflinger/SurfaceFlinger.cpp	2026-11-26 16:40:12.110685039 +0100
++++ b/services/surfaceflinger/SurfaceFlinger.cpp	2026-11-26 16:40:12.115685139 +0100
+@@ -24,6 +24,10 @@
+ 
+ #include "SurfaceFlinger.h"
+ 
++// HY300: __system_property_area_serial
++#define _REALLY_INCLUDE_SYS__SYSTEM_PROPERTIES_H_
++#include <sys/_system_properties.h>
++
+ #include <android-base/properties.h>
+ #include <android/configuration.h>
+ #include <android/hardware/configstore/1.0/ISurfaceFlingerConfigs.h>
+@@ -2059,6 +2063,29 @@
+     return runHandleTransaction;
+ }
+ 
++bool SurfaceFlinger::updateKeystone() {
++    // solo se releen las propiedades cuando alguna propiedad del sistema ha cambiado
++    const uint32_t serial = __system_property_area_serial();
++    if (serial == mKeystonePropertySerial) {
++        return false;
++    }
++    mKeystonePropertySerial = serial;
++
++    // mismas propiedades y unidades que Android 11 de fabrica: milesimas hacia dentro
++    static constexpr const char* kCorners[] = {"ltx", "lty", "rtx", "rty",
++                                               "lbx", "lby", "rbx", "rby"};
++    renderengine::Keystone keystone{};
++    for (size_t i = 0; i < keystone.size(); i++) {
++        const std::string name = std::string("persist.display.keystone_") + kCorners[i];
++        keystone[i] = static_cast<float>(base::GetIntProperty(name, 0, 0, 450)) * 0.001f;
++    }
++    if (keystone == mKeystone) {
++        return false;
++    }
++    mKeystone = keystone;
++    return true;
++}
++
+ void SurfaceFlinger::onMessageRefresh() {
+     ATRACE_CALL();
+ 
+@@ -2067,7 +2094,15 @@
+     compositionengine::CompositionRefreshArgs refreshArgs;
+     const auto& displays = ON_MAIN_THREAD(mDisplays);
+     refreshArgs.outputs.reserve(displays.size());
++    if (updateKeystone()) {
++        mGeometryInvalid = true;
++        mRepaintEverything = true;
++    }
+     for (const auto& [_, display] : displays) {
++        // HY300: solo la pantalla fisica principal; ni capturas ni pantallas virtuales
++        if (display->isPrimary()) {
++            display->getCompositionDisplay()->editState().keystone = mKeystone;
++        }
+         refreshArgs.outputs.push_back(display->getCompositionDisplay());
+     }
+     mDrawingState.traverseInZOrder([&refreshArgs](Layer* layer) {

@@ -1,0 +1,19 @@
+# nunca subir claves, volcados, respaldos ni binarios
+*.pk8
+*.pem
+*.jks
+*.keystore
+*.img
+*.img.xz
+*.apk
+*.so
+*.log
+local.properties
+build/
+.gradle/
+__pycache__/
+respaldo/
+claves/
+aosp12/
+sunxi-tools/
+*.bin

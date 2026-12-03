@@ -1,0 +1,55 @@
+diff --git a/services/core/java/com/android/server/audio/AudioService.java b/services/core/java/com/android/server/audio/AudioService.java
+index 2e02e497..279ba015 100644
+--- a/services/core/java/com/android/server/audio/AudioService.java
++++ b/services/core/java/com/android/server/audio/AudioService.java
+@@ -208,6 +208,10 @@ public class AudioService extends IAudioService.Stub
+ 
+     private static final String TAG = "AS.AudioService";
+ 
++    /** HY300: forward the media volume to the factory audio HAL */
++    private static final boolean HY300_HAL_VOLUME =
++            SystemProperties.getBoolean("ro.hy300.audio.hal_volume", false);
++
+     private final AudioSystemAdapter mAudioSystem;
+     private final SystemServerAdapter mSystemServer;
+ 
+@@ -6950,9 +6954,25 @@ public class AudioService extends IAudioService.Stub
+                     && !isFullyMuted()) {
+                 index = 1;
+             }
++            hy300SetHalVolume(index, device);
+             AudioSystem.setStreamVolumeIndexAS(mStreamType, index, device);
+         }
+ 
++        // HY300: the factory audio HAL applies the speaker and headphone volume itself (the vendor
++        // volume curves are flat), so it needs every media index, as the Android 11 framework did.
++        // Index 0 is the HAL's mute level.
++        private void hy300SetHalVolume(int index, int device) {
++            if (!HY300_HAL_VOLUME || mStreamType != AudioSystem.STREAM_MUSIC) {
++                return;
++            }
++            if (device == AudioSystem.DEVICE_OUT_SPEAKER) {
++                AudioSystem.setParameters("speaker_volume=" + index);
++            } else if (device == AudioSystem.DEVICE_OUT_WIRED_HEADSET
++                    || device == AudioSystem.DEVICE_OUT_WIRED_HEADPHONE) {
++                AudioSystem.setParameters("headphone_volume=" + index);
++            }
++        }
++
+         // must be called while synchronized VolumeStreamState.class
+         /*package*/ void applyDeviceVolume_syncVSS(int device) {
+             int index;
+@@ -7001,6 +7021,13 @@ public class AudioService extends IAudioService.Stub
+                     index = (getIndex(AudioSystem.DEVICE_OUT_DEFAULT) + 5)/10;
+                 }
+                 setStreamVolumeIndex(index, AudioSystem.DEVICE_OUT_DEFAULT);
++                // HY300: devices without a saved index play at the default one
++                for (int device : new int[] {AudioSystem.DEVICE_OUT_SPEAKER,
++                        AudioSystem.DEVICE_OUT_WIRED_HEADPHONE}) {
++                    if (!hasIndexForDevice(device)) {
++                        hy300SetHalVolume(index, device);
++                    }
++                }
+             }
+         }
+ 

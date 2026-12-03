@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/google_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/neon_screen"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="48dp"
+    android:paddingEnd="48dp">
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:layout_marginEnd="32dp"
+        android:background="@drawable/setup_panel"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@string/font_light"
+            android:text="@string/google_title"
+            android:textColor="@color/neon_text"
+            android:textSize="28sp" />
+
+        <View
+            android:layout_width="72dp"
+            android:layout_height="2dp"
+            android:layout_marginTop="12dp"
+            android:background="@color/neon_cyan" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingTop="16dp"
+            android:text="@string/google_steps"
+            android:fontFamily="@string/font_regular"
+            android:textColor="@color/neon_text"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/google_id"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@string/font_medium"
+            android:paddingTop="18dp"
+            android:textColor="@color/neon_cyan"
+            android:textSize="24sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@string/font_regular"
+            android:paddingTop="10dp"
+            android:text="@string/google_reset_hint"
+            android:textColor="@color/neon_dim"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/google_close"
+            android:layout_width="200dp"
+            android:layout_height="44dp"
+            android:layout_marginTop="20dp"
+            android:background="@drawable/pill_bg"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="@android:string/ok"
+            android:textColor="@drawable/pill_text"
+            android:textSize="16sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
+        android:background="@drawable/setup_panel"
+        android:orientation="vertical"
+        android:padding="18dp">
+
+        <ImageView
+            android:layout_width="220dp"
+            android:layout_height="220dp"
+            android:contentDescription="@string/google_title"
+            android:src="@drawable/qr_google_register" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@string/font_medium"
+            android:paddingTop="10dp"
+            android:text="google.com/android/uncertified"
+            android:textColor="@color/neon_text"
+            android:textSize="14sp" />
+    </LinearLayout>
+</LinearLayout>

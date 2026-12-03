@@ -1,0 +1,335 @@
+--- a/services/core/java/com/android/server/audio/AudioService.java
++++ b/services/core/java/com/android/server/audio/AudioService.java
+@@ -219,6 +219,13 @@
+     // HY300: connected wired output, or DEVICE_NONE; only used on the audio handler thread
+     private int mHy300WiredDevice = AudioSystem.DEVICE_NONE;
+ 
++    /** HY300: play the HDMI input on the connected Bluetooth sink */
++    private static final boolean HY300_HDMI_BT =
++            SystemProperties.getBoolean("ro.hy300.audio.hdmi_bt", false);
++
++    // HY300: null unless enabled; only used on the audio handler thread
++    private Hy300HdmiBtBridge mHy300HdmiBt;
++
+     private final AudioSystemAdapter mAudioSystem;
+     private final SystemServerAdapter mSystemServer;
+ 
+@@ -821,7 +828,7 @@
+             if (phase == SystemService.PHASE_ACTIVITY_MANAGER_READY) {
+                 mService.systemReady();
+             } else if (phase == SystemService.PHASE_BOOT_COMPLETED) {
+-                mService.mAudioHandler.post(mService::hy300SetHalOutputRoute);
++                mService.mAudioHandler.post(mService::hy300OnBootCompleted);
+             }
+         }
+     }
+@@ -1337,7 +1344,7 @@
+         // Note that we only execute this when the media server
+         // process restarts after a crash, not the first time it is started.
+         AudioSystem.setParameters("restarting=true");
+-        mAudioHandler.post(this::hy300SetHalOutputRoute);
++        mAudioHandler.post(this::hy300OnAudioServerRestarted);
+ 
+         readAndSetLowRamDevice();
+ 
+@@ -6297,10 +6304,35 @@
+         mDeviceBroker.setWiredDeviceConnectionState(type, state, address, name, caller);
+     }
+ 
++    private void hy300OnBootCompleted() {
++        hy300SetHalOutputRoute();
++        // the bridge returns to the local output with the same order, so it needs it enabled
++        if (HY300_HAL_OUTPUT_ROUTE && HY300_HDMI_BT) {
++            mHy300HdmiBt = new Hy300HdmiBtBridge(mContext, mAudioHandler.getLooper(),
++                    this::hy300SendHalOutputRoute);
++            mHy300HdmiBt.start();
++        }
++    }
++
++    private void hy300OnAudioServerRestarted() {
++        hy300SetHalOutputRoute();
++        if (mHy300HdmiBt != null) {
++            mHy300HdmiBt.onAudioServerRestarted();
++        }
++    }
++
++    private void hy300SetHalOutputRoute() {
++        hy300SendHalOutputRoute();
++        // the Bluetooth bridge may have to take the output again
++        if (mHy300HdmiBt != null) {
++            mHy300HdmiBt.scheduleUpdate();
++        }
++    }
++
+     // HY300: the factory audio HAL only connects the codec to its sound processor (needed to hear
+     // the HDMI input) and only switches to the headphone jack when it receives this order. The
+     // Android 11 framework sent it at boot and on every plug event.
+-    private void hy300SetHalOutputRoute() {
++    private void hy300SendHalOutputRoute() {
+         if (!HY300_HAL_OUTPUT_ROUTE) {
+             return;
+         }
+--- /dev/null
++++ b/services/core/java/com/android/server/audio/Hy300HdmiBtBridge.java
+@@ -0,0 +1,230 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.audio;
++
++import android.content.Context;
++import android.media.AudioDeviceCallback;
++import android.media.AudioDeviceInfo;
++import android.media.AudioDevicePort;
++import android.media.AudioFormat;
++import android.media.AudioManager;
++import android.media.AudioPatch;
++import android.media.AudioPort;
++import android.media.AudioPortConfig;
++import android.media.AudioSystem;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.ArraySet;
++import android.util.Slog;
++
++import java.util.ArrayList;
++
++/**
++ * HY300: plays the HDMI input on a Bluetooth A2DP sink.
++ *
++ * The factory audio HAL mixes the HDMI input inside its sound processor, so that sound never goes
++ * through Android. Told that the active output is A2DP, the HAL hands it to the built-in
++ * microphone port instead, and an audio patch copies it to the sink. The factory Android 11 did
++ * the same while a sink was connected; here it only lasts while an HDMI input is also on screen.
++ *
++ * Everything except {@link #setHdmiOnScreen} must run on the thread of the looper.
++ */
++public final class Hy300HdmiBtBridge {
++    private static final String TAG = "Hy300HdmiBt";
++
++    private static final int PREFERRED_RATE = 48000;
++    // lets the audio policy finish rerouting, and merges the calls made while an input opens
++    private static final int SETTLE_MS = 500;
++
++    private static final Object sLock = new Object();
++    // TV input hardware sessions that are showing an HDMI input; guarded by sLock
++    private static final ArraySet<Object> sHdmiSessions = new ArraySet<>();
++    private static Hy300HdmiBtBridge sInstance; // guarded by sLock
++
++    private final Context mContext;
++    // own handler: removeMessages() on the AudioService one would also drop posted runnables
++    private final Handler mHandler;
++    private final Runnable mRestoreOutput;
++    private final Runnable mUpdate = this::update;
++
++    private boolean mActive;
++    private AudioPatch mPatch;
++    private int mSinkId;
++
++    private final AudioDeviceCallback mDeviceCallback = new AudioDeviceCallback() {
++        @Override
++        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
++            scheduleUpdate();
++        }
++
++        @Override
++        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
++            scheduleUpdate();
++        }
++    };
++
++    /**
++     * @param restoreOutput tells the audio HAL to go back to the speaker or the headphone jack
++     */
++    Hy300HdmiBtBridge(Context context, Looper looper, Runnable restoreOutput) {
++        mContext = context;
++        mHandler = new Handler(looper);
++        mRestoreOutput = restoreOutput;
++    }
++
++    void start() {
++        synchronized (sLock) {
++            sInstance = this;
++        }
++        mContext.getSystemService(AudioManager.class)
++                .registerAudioDeviceCallback(mDeviceCallback, mHandler);
++        scheduleUpdate();
++    }
++
++    /**
++     * Called by the TV input framework when an HDMI input appears or disappears.
++     *
++     * @param session identifies the caller; the input is on screen while any session says so
++     */
++    public static void setHdmiOnScreen(Object session, boolean onScreen) {
++        synchronized (sLock) {
++            final boolean changed = onScreen
++                    ? sHdmiSessions.add(session) : sHdmiSessions.remove(session);
++            if (changed && sInstance != null) {
++                sInstance.scheduleUpdate();
++            }
++        }
++    }
++
++    void scheduleUpdate() {
++        mHandler.removeCallbacks(mUpdate);
++        mHandler.postDelayed(mUpdate, SETTLE_MS);
++    }
++
++    /** The audio server restarted: the patch no longer exists. */
++    void onAudioServerRestarted() {
++        mHandler.post(() -> {
++            mPatch = null;
++            mActive = false;
++            scheduleUpdate();
++        });
++    }
++
++    private void update() {
++        final boolean hdmi;
++        synchronized (sLock) {
++            hdmi = !sHdmiSessions.isEmpty();
++        }
++        final AudioDevicePort sink = hdmi ? findRoutedA2dpSink() : null;
++        if (sink == null) {
++            stop();
++            return;
++        }
++        if (mPatch != null && mSinkId != sink.id()) {
++            releasePatch();
++        }
++        // sent on every update: a wired plug event may have changed the output behind our back
++        mActive = true;
++        AudioSystem.setParameters("audio_devices_out_active=AUDIO_A2DP");
++        if (mPatch == null && !createPatch(sink)) {
++            // without the patch the HDMI input would be silent everywhere
++            stop();
++        }
++    }
++
++    private void stop() {
++        releasePatch();
++        if (mActive) {
++            mActive = false;
++            Slog.i(TAG, "HDMI sound back to the local output");
++            mRestoreOutput.run();
++        }
++    }
++
++    /** @return the A2DP sink that media is routed to, or null */
++    private AudioDevicePort findRoutedA2dpSink() {
++        final int routed = AudioSystem.getDevicesForStream(AudioSystem.STREAM_MUSIC);
++        for (AudioDevicePort port : listDevicePorts()) {
++            if (port.role() == AudioPort.ROLE_SINK
++                    && AudioSystem.DEVICE_OUT_ALL_A2DP_SET.contains(port.type())
++                    && (routed & port.type()) == port.type()) {
++                return port;
++            }
++        }
++        return null;
++    }
++
++    private boolean createPatch(AudioDevicePort sink) {
++        AudioDevicePort source = null;
++        for (AudioDevicePort port : listDevicePorts()) {
++            if (port.type() == AudioSystem.DEVICE_IN_BUILTIN_MIC) {
++                source = port;
++                break;
++            }
++        }
++        if (source == null) {
++            Slog.w(TAG, "No built-in microphone port");
++            return false;
++        }
++        final AudioPortConfig sourceConfig = source.buildConfig(pickRate(source),
++                AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, null);
++        final AudioPortConfig sinkConfig = sink.buildConfig(pickRate(sink),
++                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT, null);
++        final AudioPatch[] patch = new AudioPatch[1];
++        final int status = AudioManager.createAudioPatch(patch,
++                new AudioPortConfig[] { sourceConfig }, new AudioPortConfig[] { sinkConfig });
++        if (status != AudioManager.SUCCESS || patch[0] == null) {
++            Slog.w(TAG, "createAudioPatch failed: " + status);
++            return false;
++        }
++        mPatch = patch[0];
++        mSinkId = sink.id();
++        Slog.i(TAG, "HDMI sound sent to Bluetooth");
++        return true;
++    }
++
++    private void releasePatch() {
++        if (mPatch == null) {
++            return;
++        }
++        // fails harmlessly if the audio policy already removed it with the sink
++        final int status = AudioManager.releaseAudioPatch(mPatch);
++        if (status != AudioManager.SUCCESS) {
++            Slog.i(TAG, "releaseAudioPatch: " + status);
++        }
++        mPatch = null;
++    }
++
++    private static ArrayList<AudioDevicePort> listDevicePorts() {
++        final ArrayList<AudioDevicePort> ports = new ArrayList<>();
++        if (AudioManager.listAudioDevicePorts(ports) != AudioManager.SUCCESS) {
++            Slog.w(TAG, "Cannot list the audio ports");
++            ports.clear();
++        }
++        return ports;
++    }
++
++    private static int pickRate(AudioDevicePort port) {
++        final int[] rates = port.samplingRates();
++        for (int rate : rates) {
++            if (rate == PREFERRED_RATE) {
++                return rate;
++            }
++        }
++        return rates.length > 0 ? rates[0] : PREFERRED_RATE;
++    }
++}
+--- a/services/core/java/com/android/server/tv/TvInputHardwareManager.java
++++ b/services/core/java/com/android/server/tv/TvInputHardwareManager.java
+@@ -62,6 +62,7 @@
+ import com.android.internal.util.DumpUtils;
+ import com.android.internal.util.IndentingPrintWriter;
+ import com.android.server.SystemService;
++import com.android.server.audio.Hy300HdmiBtBridge;
+ 
+ import java.io.FileDescriptor;
+ import java.io.PrintWriter;
+@@ -880,6 +881,7 @@
+                     mAudioPatch = null;
+                 }
+                 mReleased = true;
++                Hy300HdmiBtBridge.setHdmiOnScreen(this, false);
+             }
+         }
+ 
+@@ -894,6 +896,12 @@
+                     throw new IllegalStateException("Device already released.");
+                 }
+ 
++                // HY300: before the checks below, because the factory HDMI app passes a null
++                // config and shows the picture through its own path
++                if (mInfo.getType() == TvInputHardwareInfo.TV_INPUT_TYPE_HDMI) {
++                    Hy300HdmiBtBridge.setHdmiOnScreen(this, surface != null);
++                }
++
+                 int result = TvInputHal.SUCCESS;
+                 if (surface == null) {
+                     // The value of config is ignored when surface == null.

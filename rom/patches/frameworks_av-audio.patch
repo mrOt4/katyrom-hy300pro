@@ -1,0 +1,24 @@
+diff --git a/media/libaudiohal/impl/DeviceHalHidl.cpp b/media/libaudiohal/impl/DeviceHalHidl.cpp
+index aa94eea..9505dbf 100644
+--- a/media/libaudiohal/impl/DeviceHalHidl.cpp
++++ b/media/libaudiohal/impl/DeviceHalHidl.cpp
+@@ -20,6 +20,7 @@
+ //#define LOG_NDEBUG 0
+ 
+ #include <cutils/native_handle.h>
++#include <cutils/properties.h>
+ #include <hwbinder/IPCThreadState.h>
+ #include <media/AudioContainers.h>
+ #include <utils/Log.h>
+@@ -357,6 +358,11 @@ status_t DeviceHalHidl::releaseAudioPatch(audio_patch_handle_t patch) {
+ template <typename HalPort>
+ status_t DeviceHalHidl::getAudioPortImpl(HalPort *port) {
+     if (mDevice == 0) return NO_INIT;
++#if MAJOR_VERSION < 7
++    // HY300: el HAL de audio de fabrica no tiene get_audio_port y su capa HIDL la llama sin
++    // comprobarlo (cae con puntero nulo). Se responde "no disponible" sin llegar a llamarla.
++    if (property_get_bool("ro.hy300.audio.no_get_audio_port", false)) return INVALID_OPERATION;
++#endif
+     AudioPort hidlPort;
+     HidlUtils::audioPortFromHal(*port, &hidlPort);
+     Result retval;

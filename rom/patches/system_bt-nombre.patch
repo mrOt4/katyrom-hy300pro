@@ -1,0 +1,18 @@
+diff --git a/stack/btm/btm_inq.cc b/stack/btm/btm_inq.cc
+index 890cd3a..662dfd9 100644
+--- a/stack/btm/btm_inq.cc
++++ b/stack/btm/btm_inq.cc
+@@ -1462,6 +1462,13 @@ void btm_process_remote_name(const RawAddress* bda, BD_NAME bdn,
+ }
+ 
+ void btm_inq_remote_name_timer_timeout(UNUSED_ATTR void* data) {
++  // HY300: the aic8800 controller may never answer a name request, and then it
++  // rejects every following one (Command Disallowed) until the pending one is
++  // cancelled.
++  if (btm_cb.btm_inq_vars.remname_active &&
++      !BTM_UseLeLink(btm_cb.btm_inq_vars.remname_bda)) {
++    btsnd_hcic_rmt_name_req_cancel(btm_cb.btm_inq_vars.remname_bda);
++  }
+   btm_inq_rmt_name_failed_cancelled();
+ }
+ 

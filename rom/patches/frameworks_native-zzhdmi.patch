@@ -1,0 +1,29 @@
+diff --git a/libs/gui/Surface.cpp b/libs/gui/Surface.cpp
+index 353a91d..6fa43a1 100644
+--- a/libs/gui/Surface.cpp
++++ b/libs/gui/Surface.cpp
+@@ -23,6 +23,7 @@
+ #include <condition_variable>
+ #include <deque>
+ #include <mutex>
++#include <new>
+ #include <thread>
+ 
+ #include <inttypes.h>
+@@ -2633,3 +2634,16 @@ void Surface::destroy() {
+ }
+ 
+ }; // namespace android
++
++// HY300: libhdmi_jni de fabrica (Android 11) llama a Surface(producer, controlledByApp).
++// El constructor actual tiene un parametro mas, asi que se exporta el simbolo antiguo.
++// Reserva 6208 bytes, suficientes para este Surface.
++static_assert(sizeof(void*) != 4 || sizeof(android::Surface) <= 6208, "Surface no cabe");
++
++extern "C" __attribute__((visibility("default"))) void*
++_ZN7android7SurfaceC1ERKNS_2spINS_22IGraphicBufferProducerEEEb(
++        void* self, const android::sp<android::IGraphicBufferProducer>& producer,
++        bool controlledByApp) {
++    // En ARM los constructores devuelven this.
++    return new (self) android::Surface(producer, controlledByApp, nullptr);
++}

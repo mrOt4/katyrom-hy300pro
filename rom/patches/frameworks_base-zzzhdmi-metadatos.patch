@@ -1,0 +1,21 @@
+diff --git a/media/java/android/media/tv/TvInputInfo.java b/media/java/android/media/tv/TvInputInfo.java
+index 54cb2bff..1ee2668a 100644
+--- a/media/java/android/media/tv/TvInputInfo.java
++++ b/media/java/android/media/tv/TvInputInfo.java
+@@ -992,6 +992,16 @@ public final class TvInputInfo implements Parcelable {
+         private void parseServiceMetadata(int inputType) {
+             ServiceInfo si = mResolveInfo.serviceInfo;
+             PackageManager pm = mContext.getPackageManager();
++            // HY300: Android 11 always filled in ServiceInfo.metaData. The factory HDMI input
++            // service resolves itself without GET_META_DATA, so fetch it here if missing.
++            if (si.metaData == null) {
++                try {
++                    si.metaData = pm.getServiceInfo(new ComponentName(si.packageName, si.name),
++                            PackageManager.GET_META_DATA).metaData;
++                } catch (PackageManager.NameNotFoundException e) {
++                    Log.w(TAG, "HY300: service not found: " + si.name, e);
++                }
++            }
+             try (XmlResourceParser parser =
+                          si.loadXmlMetaData(pm, TvInputService.SERVICE_META_DATA)) {
+                 if (parser == null) {

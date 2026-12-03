@@ -1,0 +1,21 @@
+# Tipos propios del HY300 para poder pasar SELinux a modo estricto.
+type sysfs_hy300_angle, fs_type, sysfs_type;
+type sysfs_hy300_fan, fs_type, sysfs_type;
+type sysfs_hy300_usb, fs_type, sysfs_type;
+
+product_internal_prop(hy300_keystone_prop)
+product_internal_prop(hy300_usbpc_prop)
+product_internal_prop(hy300_hdcp_prop)
+
+# trapecio: el launcher lee el sensor y escribe las esquinas; SurfaceFlinger las lee
+allow platform_app sysfs_hy300_angle:file r_file_perms;
+set_prop(platform_app, hy300_keystone_prop)
+get_prop(surfaceflinger, hy300_keystone_prop)
+# vigilancia del ventilador
+allow system_server sysfs_hy300_fan:file r_file_perms;
+# modo PC: el launcher lo pide e init lee el nodo USB
+set_prop(platform_app, hy300_usbpc_prop)
+allow init sysfs_hy300_usb:file r_file_perms;
+# compositor de fabrica
+r_dir_file(surfaceflinger, hal_graphics_composer_server)
+set_prop(hal_graphics_composer_server, hy300_hdcp_prop)

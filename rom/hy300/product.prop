@@ -1,0 +1,11 @@
+# Ajustes por defecto del HY300. Van en product/etc/build.prop, que se carga despues que el vendor
+# de fabrica (este anuncia el equipo como ADT-3).
+ro.product.model=HY300 Pro
+ro.product.locale=es-ES
+persist.sys.timezone=Europe/Madrid
+ro.boot.wificountrycode=ES
+ro.com.google.clientidbase=android-google
+# nombre de la ROM en Ajustes > Informacion > Numero de compilacion
+ro.build.display.id=KatyROM-HY300PRO 1.0
+# ADB pide autorizacion en pantalla (la base de ejemplo la desactiva)
+ro.adb.secure=1

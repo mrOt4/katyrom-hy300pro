@@ -1,0 +1,72 @@
+diff --git a/services/core/java/com/android/server/audio/AudioService.java b/services/core/java/com/android/server/audio/AudioService.java
+--- a/services/core/java/com/android/server/audio/AudioService.java
++++ b/services/core/java/com/android/server/audio/AudioService.java
+@@ -212,6 +212,13 @@
+     private static final boolean HY300_HAL_VOLUME =
+             SystemProperties.getBoolean("ro.hy300.audio.hal_volume", false);
+ 
++    /** HY300: tell the factory audio HAL which output is active */
++    private static final boolean HY300_HAL_OUTPUT_ROUTE =
++            SystemProperties.getBoolean("ro.hy300.audio.output_route", false);
++
++    // HY300: connected wired output, or DEVICE_NONE; only used on the audio handler thread
++    private int mHy300WiredDevice = AudioSystem.DEVICE_NONE;
++
+     private final AudioSystemAdapter mAudioSystem;
+     private final SystemServerAdapter mSystemServer;
+ 
+@@ -813,6 +820,8 @@
+         public void onBootPhase(int phase) {
+             if (phase == SystemService.PHASE_ACTIVITY_MANAGER_READY) {
+                 mService.systemReady();
++            } else if (phase == SystemService.PHASE_BOOT_COMPLETED) {
++                mService.mAudioHandler.post(mService::hy300SetHalOutputRoute);
+             }
+         }
+     }
+@@ -1328,6 +1337,7 @@
+         // Note that we only execute this when the media server
+         // process restarts after a crash, not the first time it is started.
+         AudioSystem.setParameters("restarting=true");
++        mAudioHandler.post(this::hy300SetHalOutputRoute);
+ 
+         readAndSetLowRamDevice();
+ 
+@@ -6274,9 +6284,37 @@
+                 .set(MediaMetrics.Property.STATE,
+                         state == CONNECTION_STATE_CONNECTED ? "connected" : "disconnected")
+                 .record();
++        // HY300: queued before the broker handles the change, so the HAL knows the new output
++        // before it receives the volume for it
++        if (type == AudioSystem.DEVICE_OUT_WIRED_HEADSET
++                || type == AudioSystem.DEVICE_OUT_WIRED_HEADPHONE) {
++            mAudioHandler.post(() -> {
++                mHy300WiredDevice = state == CONNECTION_STATE_CONNECTED
++                        ? type : AudioSystem.DEVICE_NONE;
++                hy300SetHalOutputRoute();
++            });
++        }
+         mDeviceBroker.setWiredDeviceConnectionState(type, state, address, name, caller);
+     }
+ 
++    // HY300: the factory audio HAL only connects the codec to its sound processor (needed to hear
++    // the HDMI input) and only switches to the headphone jack when it receives this order. The
++    // Android 11 framework sent it at boot and on every plug event.
++    private void hy300SetHalOutputRoute() {
++        if (!HY300_HAL_OUTPUT_ROUTE) {
++            return;
++        }
++        final boolean wired = mHy300WiredDevice != AudioSystem.DEVICE_NONE;
++        AudioSystem.setParameters("audio_devices_out_active="
++                + (wired ? "AUDIO_HEADPHONE" : "AUDIO_SPEAKER"));
++        AudioSystem.setParameters("headphone_exist=" + (wired ? 1 : 0));
++        // the HAL keeps the volume of the previous output until it gets the new one
++        synchronized (VolumeStreamState.class) {
++            mStreamStates[AudioSystem.STREAM_MUSIC].applyDeviceVolume_syncVSS(
++                    wired ? mHy300WiredDevice : AudioSystem.DEVICE_OUT_SPEAKER);
++        }
++    }
++
+     /**
+      * @hide
+      * The states that can be used with AudioService.setBluetoothHearingAidDeviceConnectionState()

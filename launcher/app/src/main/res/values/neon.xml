@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paleta cyberpunk del HY300: fondo violeta casi negro, cian para el foco y magenta como segundo acento. -->
+<resources>
+    <color name="neon_bg">#FF0B0716</color>
+    <color name="neon_panel">#F2140E26</color>
+    <color name="neon_card">#FF1A1230</color>
+    <color name="neon_cyan">#FF00E5FF</color>
+    <color name="neon_magenta">#FFFF2BD6</color>
+    <color name="neon_text">#FFE8F6FF</color>
+    <color name="neon_dim">#FF9A8FBF</color>
+</resources>

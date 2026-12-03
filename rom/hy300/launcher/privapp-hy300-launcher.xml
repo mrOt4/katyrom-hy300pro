@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <privapp-permissions package="com.gathin.tvhome">
+        <permission name="android.permission.WRITE_SECURE_SETTINGS"/>
+        <!-- Limpiador -->
+        <permission name="android.permission.FORCE_STOP_PACKAGES"/>
+        <permission name="android.permission.DELETE_CACHE_FILES"/>
+        <!-- Tecla source -->
+        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND"/>
+        <!-- Restablecer servicios de Google desde el asistente -->
+        <permission name="android.permission.REBOOT"/>
+    </privapp-permissions>
+</permissions>

@@ -1,0 +1,34 @@
+// Launcher propio del HY300 (launcher/hy300-launcher), refirmado con la clave de plataforma para que
+// pueda escribir las propiedades del trapecio. Sustituye al escritorio de ejemplo de Android TV.
+android_app_import {
+    name: "HY300Launcher",
+    apk: "HY300Launcher.apk",
+    certificate: "platform",
+    privileged: true,
+    product_specific: true,
+    overrides: ["TvSampleLeanbackLauncher"],
+    required: [
+        "privapp_hy300_launcher",
+        "default_permissions_hy300_launcher",
+        "HY300VLC",
+    ],
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+prebuilt_etc {
+    name: "privapp_hy300_launcher",
+    product_specific: true,
+    sub_dir: "permissions",
+    src: "privapp-hy300-launcher.xml",
+    filename_from_src: true,
+}
+
+prebuilt_etc {
+    name: "default_permissions_hy300_launcher",
+    product_specific: true,
+    sub_dir: "default-permissions",
+    src: "default-hy300-launcher.xml",
+    filename_from_src: true,
+}

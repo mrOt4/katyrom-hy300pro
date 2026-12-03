@@ -1,0 +1,21 @@
+# Ajustes del HY300 que el Android 11 de fabrica hacia dentro de su init modificado.
+# El init de Allwinner enlaza la particion UDISK como userdata; sin el enlace, /data no se monta.
+on early-fs
+    symlink /dev/block/by-name/UDISK /dev/block/by-name/userdata
+
+# Modo raton del mando (hy300/irmouse).
+service hy300irmouse /system/bin/hy300_irmouse
+    class late_start
+    user root
+    group root input uhid
+    seclabel u:r:su:s0
+
+# El puerto USB arranca como en fabrica, en modo memorias (host). Pasar a dispositivo y volver no funciona
+# sin reiniciar, asi que no se cambia al arrancar. El valor 2 deja sin efecto el "1" guardado por versiones
+# anteriores (la accion del vendor solo responde a 0 y 1); vale a partir del siguiente arranque.
+on boot
+    setprop persist.sys.usb0device 2
+
+# Modo PC (ADB) pedido desde el lanzador, solo hasta reiniciar.
+on property:sys.hy300.usbpc=1
+    copy /sys/devices/platform/soc@2900000/soc@2900000:usbc0@0/usb_device /dev/null

@@ -1,0 +1,293 @@
+diff -ruN a/services/core/java/com/android/server/hy300/FanJudge.java b/services/core/java/com/android/server/hy300/FanJudge.java
+--- a/services/core/java/com/android/server/hy300/FanJudge.java	1970-01-01 01:00:00.000000000 +0100
++++ b/services/core/java/com/android/server/hy300/FanJudge.java	2026-11-27 11:20:25.221236755 +0100
+@@ -0,0 +1,83 @@
++/*
++ * HY300: decide, a partir del contador de pulsos del ventilador, cuando avisar y cuando apagar.
++ * Sin dependencias de Android para poder probarlo en el PC.
++ */
++package com.android.server.hy300;
++
++final class FanJudge {
++    enum Verdict { NONE, WARN, RECOVERED, SHUTDOWN }
++
++    /** Lecturas lentas seguidas para avisar. */
++    static final int SLOW_SAMPLES_TO_WARN = 4;
++    /** Lecturas buenas seguidas para retirar el aviso. */
++    static final int GOOD_SAMPLES_TO_RECOVER = 2;
++    /** Tiempo minimo con el aviso en pantalla antes de apagar. */
++    static final long WARNING_MS = 6000;
++
++    private boolean mHasBase;
++    private long mCount;
++    private long mTimeMs;
++    private int mSlow;
++    private int mGood;
++    private boolean mWarning;
++    private long mWarningSinceMs;
++
++    boolean isWarning() {
++        return mWarning;
++    }
++
++    /** Olvida la ultima lectura (suspension o fallo de lectura); no cambia el aviso. */
++    void forgetBase() {
++        mHasBase = false;
++    }
++
++    void reset() {
++        mHasBase = false;
++        mSlow = 0;
++        mGood = 0;
++        mWarning = false;
++    }
++
++    /**
++     * @param count contador acumulado de pulsos
++     * @param nowMs reloj monotono de la lectura
++     * @param minPerSecond ritmo por debajo del cual el ventilador se considera fallando
++     */
++    Verdict sample(long count, long nowMs, int minPerSecond) {
++        final boolean hadBase = mHasBase;
++        final long pulses = count - mCount;
++        final long elapsedMs = nowMs - mTimeMs;
++        mHasBase = true;
++        mCount = count;
++        mTimeMs = nowMs;
++        // Primera lectura, o alguien puso el contador a cero: no hay ritmo que medir.
++        if (!hadBase || pulses < 0 || elapsedMs <= 0) {
++            return Verdict.NONE;
++        }
++
++        if (pulses * 1000 < minPerSecond * elapsedMs) {
++            mGood = 0;
++            if (!mWarning) {
++                if (++mSlow < SLOW_SAMPLES_TO_WARN) {
++                    return Verdict.NONE;
++                }
++                mWarning = true;
++                mWarningSinceMs = nowMs;
++                return Verdict.WARN;
++            }
++            return nowMs - mWarningSinceMs >= WARNING_MS ? Verdict.SHUTDOWN : Verdict.NONE;
++        }
++
++        if (!mWarning) {
++            mSlow = 0;
++            return Verdict.NONE;
++        }
++        if (++mGood < GOOD_SAMPLES_TO_RECOVER) {
++            return Verdict.NONE;
++        }
++        mSlow = 0;
++        mGood = 0;
++        mWarning = false;
++        return Verdict.RECOVERED;
++    }
++}
+diff -ruN a/services/core/java/com/android/server/hy300/Hy300FanService.java b/services/core/java/com/android/server/hy300/Hy300FanService.java
+--- a/services/core/java/com/android/server/hy300/Hy300FanService.java	1970-01-01 01:00:00.000000000 +0100
++++ b/services/core/java/com/android/server/hy300/Hy300FanService.java	2026-11-27 11:23:08.173496261 +0100
+@@ -0,0 +1,185 @@
++/*
++ * HY300: vigila el ventilador del proyector, como hacia el Android 11 de fabrica. Solo lee el contador de
++ * pulsos del nucleo (la velocidad la gobierna el nucleo); si deja de avanzar avisa en pantalla y, si no se
++ * recupera, apaga el equipo. Se activa con ro.hy300.fan_guard=true.
++ */
++package com.android.server.hy300;
++
++import android.app.AlertDialog;
++import android.content.Context;
++import android.os.Build;
++import android.os.FileUtils;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.PowerManager;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.util.Slog;
++import android.view.WindowManager;
++
++import com.android.server.SystemService;
++import com.android.server.UiThread;
++
++import java.io.File;
++import java.io.IOException;
++import java.util.Locale;
++
++public final class Hy300FanService extends SystemService {
++    private static final String TAG = "Hy300Fan";
++    private static final String COUNTER = "/sys/devices/platform/fan_ctrl/debug_fantrl";
++    /** El Android 11 de fabrica exigia 85 pulsos cada 1,8 s (47/s). Girando se miden unos 190/s. */
++    private static final int MIN_PER_SECOND = 47;
++    /** Solo en versiones userdebug: permite subir el minimo para simular un fallo. Nunca lo baja. */
++    private static final String TEST_PROPERTY = "debug.hy300.fan_min";
++    private static final long PERIOD_MS = 2000;
++    /** Margen tras arrancar o despertar para que el ventilador coja velocidad. */
++    private static final long SETTLE_MS = 10000;
++
++    private final FanJudge mJudge = new FanJudge();
++    private Handler mHandler;
++    private PowerManager mPowerManager;
++    private long mSettleUntil;
++    private long mLastElapsed;
++    private long mLastUptime;
++    private boolean mReadFailed;
++    /** Solo se usa en el hilo de interfaz. */
++    private AlertDialog mDialog;
++
++    public Hy300FanService(Context context) {
++        super(context);
++    }
++
++    @Override
++    public void onStart() {
++    }
++
++    @Override
++    public void onBootPhase(int phase) {
++        if (phase != PHASE_BOOT_COMPLETED) {
++            return;
++        }
++        mPowerManager = getContext().getSystemService(PowerManager.class);
++        // Hilo propio: un atasco de la interfaz no debe retrasar la vigilancia.
++        final HandlerThread thread = new HandlerThread(TAG);
++        thread.start();
++        mHandler = new Handler(thread.getLooper());
++        mLastElapsed = SystemClock.elapsedRealtime();
++        mLastUptime = SystemClock.uptimeMillis();
++        mSettleUntil = mLastElapsed + SETTLE_MS;
++        mHandler.postDelayed(mPoll, PERIOD_MS);
++        Slog.i(TAG, "vigilando " + COUNTER + ", minimo " + MIN_PER_SECOND + "/s");
++    }
++
++    private final Runnable mPoll = new Runnable() {
++        @Override
++        public void run() {
++            boolean again = true;
++            try {
++                again = poll();
++            } catch (RuntimeException e) {
++                // Una excepcion aqui tumbaria system_server.
++                Slog.e(TAG, "fallo al vigilar el ventilador", e);
++            }
++            if (again) {
++                mHandler.postDelayed(this, PERIOD_MS);
++            }
++        }
++    };
++
++    /** @return false cuando ya no hay que seguir leyendo. */
++    private boolean poll() {
++        final long now = SystemClock.elapsedRealtime();
++        final long uptime = SystemClock.uptimeMillis();
++        // elapsedRealtime cuenta el tiempo suspendido y uptimeMillis no.
++        final boolean slept = (now - mLastElapsed) - (uptime - mLastUptime) > 500;
++        mLastElapsed = now;
++        mLastUptime = uptime;
++        if (slept) {
++            mJudge.forgetBase();
++            mSettleUntil = now + SETTLE_MS;
++        }
++        // En reposo no se vigila, salvo que el aviso ya estuviera en marcha.
++        if (!mJudge.isWarning() && !mPowerManager.isInteractive()) {
++            mJudge.reset();
++            mSettleUntil = now + SETTLE_MS;
++            return true;
++        }
++        if (now < mSettleUntil) {
++            return true;
++        }
++
++        final long count;
++        try {
++            count = Long.parseLong(FileUtils.readTextFile(new File(COUNTER), 32, null).trim());
++        } catch (IOException | NumberFormatException e) {
++            // Sin lectura no se apaga: seria peor un apagado en falso en cada arranque.
++            if (!mReadFailed) {
++                Slog.e(TAG, "no se puede leer el contador del ventilador", e);
++            }
++            mReadFailed = true;
++            mJudge.forgetBase();
++            return true;
++        }
++        mReadFailed = false;
++
++        switch (mJudge.sample(count, now, minPerSecond())) {
++            case WARN:
++                Slog.w(TAG, "ventilador lento o parado: aviso");
++                showWarning();
++                break;
++            case RECOVERED:
++                Slog.i(TAG, "ventilador recuperado");
++                hideWarning();
++                break;
++            case SHUTDOWN:
++                Slog.e(TAG, "el ventilador no se recupera: apagando");
++                mPowerManager.shutdown(false, "thermal,fan", false);
++                return false;
++            default:
++                break;
++        }
++        return true;
++    }
++
++    private static int minPerSecond() {
++        if (!Build.IS_DEBUGGABLE) {
++            return MIN_PER_SECOND;
++        }
++        return Math.max(MIN_PER_SECOND, SystemProperties.getInt(TEST_PROPERTY, 0));
++    }
++
++    private void showWarning() {
++        UiThread.getHandler().post(() -> {
++            try {
++                if (mDialog == null) {
++                    final boolean es = "es".equals(Locale.getDefault().getLanguage());
++                    mDialog = new AlertDialog.Builder(getUiContext(),
++                            android.R.style.Theme_DeviceDefault_Dialog_Alert)
++                            .setTitle(es ? "Fallo del ventilador" : "Fan failure")
++                            .setMessage(es
++                                    ? "El ventilador no gira correctamente. El proyector se apagará."
++                                    : "The fan is not working properly. The projector will shut down.")
++                            .setCancelable(false)
++                            .create();
++                    mDialog.getWindow().setType(WindowManager.LayoutParams.TYPE_SYSTEM_ERROR);
++                }
++                mDialog.show();
++            } catch (RuntimeException e) {
++                // Sin aviso en pantalla se apaga igualmente.
++                Slog.e(TAG, "no se pudo mostrar el aviso", e);
++            }
++        });
++    }
++
++    private void hideWarning() {
++        UiThread.getHandler().post(() -> {
++            try {
++                if (mDialog != null) {
++                    mDialog.dismiss();
++                }
++            } catch (RuntimeException e) {
++                Slog.e(TAG, "no se pudo retirar el aviso", e);
++            }
++        });
++    }
++}
+diff -ruN a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+--- a/services/java/com/android/server/SystemServer.java	2026-11-27 11:20:17.778074488 +0100
++++ b/services/java/com/android/server/SystemServer.java	2026-11-27 11:20:45.023891470 +0100
+@@ -2530,6 +2530,13 @@
+         mSystemServiceManager.startService(TracingServiceProxy.class);
+         t.traceEnd();
+ 
++        // HY300: aviso y apagado por fallo del ventilador.
++        if (SystemProperties.getBoolean("ro.hy300.fan_guard", false)) {
++            t.traceBegin("StartHy300FanService");
++            mSystemServiceManager.startService(com.android.server.hy300.Hy300FanService.class);
++            t.traceEnd();
++        }
++
+         // It is now time to start up the app processes...
+ 
+         t.traceBegin("MakeLockSettingsServiceReady");

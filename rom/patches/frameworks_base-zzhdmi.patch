@@ -1,0 +1,269 @@
+diff --git a/services/core/java/com/android/server/am/ActivityManagerService.java b/services/core/java/com/android/server/am/ActivityManagerService.java
+index 38300f66..a7b267f5 100644
+--- a/services/core/java/com/android/server/am/ActivityManagerService.java
++++ b/services/core/java/com/android/server/am/ActivityManagerService.java
+@@ -12724,7 +12724,10 @@ public class ActivityManagerService extends IActivityManager.Stub
+                 || TelephonyManager.ACTION_REQUEST_OMADM_CONFIGURATION_UPDATE.equals(action)
+                 || SuggestionSpan.ACTION_SUGGESTION_PICKED.equals(action)
+                 || AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION.equals(action)
+-                || AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION.equals(action)) {
++                || AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION.equals(action)
++                // HY300: avisos HDMI de TvInputHal, como en el framework de fabrica
++                || "android.intent.action.TIF_HOTPLUG_CHANGE".equals(action)
++                || "android.intent.action.TIF_SIGNAL_CHANGE".equals(action)) {
+             // Broadcast is either protected, or it's a public action that
+             // we've relaxed, so it's fine for system internals to send.
+             return;
+diff --git a/services/core/java/com/android/server/tv/TvInputHal.java b/services/core/java/com/android/server/tv/TvInputHal.java
+index 07725038..2d6667c5 100644
+--- a/services/core/java/com/android/server/tv/TvInputHal.java
++++ b/services/core/java/com/android/server/tv/TvInputHal.java
+@@ -16,12 +16,15 @@
+ 
+ package com.android.server.tv;
+ 
++import android.content.Context;
++import android.content.Intent;
+ import android.hardware.tv.input.V1_0.Constants;
+ import android.media.tv.TvInputHardwareInfo;
+ import android.media.tv.TvStreamConfig;
+ import android.os.Handler;
+ import android.os.Message;
+ import android.os.MessageQueue;
++import android.os.UserHandle;
+ import android.util.Slog;
+ import android.util.SparseArray;
+ import android.util.SparseIntArray;
+@@ -47,6 +50,17 @@ final class TvInputHal implements Handler.Callback {
+     public static final int EVENT_STREAM_CONFIGURATION_CHANGED =
+             Constants.EVENT_STREAM_CONFIGURATIONS_CHANGED;
+     public static final int EVENT_FIRST_FRAME_CAPTURED = 4;
++    // HY300: avisos del HAL de fabrica.
++    private static final int EVENT_SIGNAL_CHANGE = Constants.EVENT_SIGNAL_CHANGE;
++    private static final int EVENT_HOTPLUG = Constants.EVENT_HOTPLUG;
++
++    // HY300: difusiones que esperan las aplicaciones de fabrica, con sus mismos extras.
++    static final String ACTION_TIF_HOTPLUG_CHANGE = "android.intent.action.TIF_HOTPLUG_CHANGE";
++    static final String ACTION_TIF_SIGNAL_CHANGE = "android.intent.action.TIF_SIGNAL_CHANGE";
++    private static final String[] SIGNAL_EXTRAS = {
++        "device_id", "signal_id", "frame_rate", "interlace", "color_format", "color_space",
++        "hsize", "vsize", "hdrMode", "full_range", "dvi_mode",
++    };
+ 
+     public interface Callback {
+         void onDeviceAvailable(TvInputHardwareInfo info, TvStreamConfig[] configs);
+@@ -72,7 +86,12 @@ final class TvInputHal implements Handler.Callback {
+     private final SparseIntArray mStreamConfigGenerations = new SparseIntArray();
+     private final SparseArray<TvStreamConfig[]> mStreamConfigs = new SparseArray<>();
+ 
+-    public TvInputHal(Callback callback) {
++    private final Context mContext;
++    // HY300: ultimo estado del cable avisado por HOTPLUG, por dispositivo.
++    private final SparseIntArray mHotplugCableStatus = new SparseIntArray();
++
++    public TvInputHal(Context context, Callback callback) {
++        mContext = context;
+         mCallback = callback;
+         mHandler = new Handler(this);
+     }
+@@ -153,6 +172,57 @@ final class TvInputHal implements Handler.Callback {
+                 mHandler.obtainMessage(EVENT_STREAM_CONFIGURATION_CHANGED, deviceId, streamId));
+     }
+ 
++    // HY300: se pasan por la cola del Handler para que lleguen despues de DEVICE_AVAILABLE.
++    private void streamHotplugChangedFromNative(int deviceId, int state) {
++        mHandler.obtainMessage(EVENT_HOTPLUG, deviceId, state).sendToTarget();
++    }
++
++    private void streamSignalChangedFromNative(int deviceId, int signalId, int frameRate,
++            int interlace, int colorFormat, int colorSpace, int hSize, int vSize, int hdrMode,
++            int fullRange, int dviMode) {
++        int[] values = {deviceId, signalId, frameRate, interlace, colorFormat, colorSpace,
++                hSize, vSize, hdrMode, fullRange, dviMode};
++        mHandler.obtainMessage(EVENT_SIGNAL_CHANGE, deviceId, 0, values).sendToTarget();
++    }
++
++    private void handleHotplug(int deviceId, int state) {
++        Intent intent = new Intent(ACTION_TIF_HOTPLUG_CHANGE);
++        intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++        intent.putExtra("device_id", deviceId);
++        // La aplicacion de fabrica espera el valor sin convertir (0 = sin cable).
++        intent.putExtra("state", state);
++        mContext.sendStickyBroadcastAsUser(intent, UserHandle.ALL);
++
++        int cableConnectionStatus = state != 0
++                ? Constants.CABLE_CONNECTION_STATUS_CONNECTED
++                : Constants.CABLE_CONNECTION_STATUS_DISCONNECTED;
++        mHotplugCableStatus.put(deviceId, cableConnectionStatus);
++        notifyCachedConfigs(deviceId, cableConnectionStatus);
++    }
++
++    private void handleSignalChange(int deviceId, int[] values) {
++        Intent intent = new Intent(ACTION_TIF_SIGNAL_CHANGE);
++        intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++        for (int i = 0; i < SIGNAL_EXTRAS.length; ++i) {
++            intent.putExtra(SIGNAL_EXTRAS[i], values[i]);
++        }
++        mContext.sendBroadcastAsUser(intent, UserHandle.ALL);
++
++        notifyCachedConfigs(deviceId, mHotplugCableStatus.get(deviceId,
++                Constants.CABLE_CONNECTION_STATUS_UNKNOWN));
++    }
++
++    // Igual que fabrica: se avisa con la configuracion ya conocida, sin cambiar su generacion.
++    private void notifyCachedConfigs(int deviceId, int cableConnectionStatus) {
++        TvStreamConfig[] configs;
++        synchronized (mLock) {
++            configs = mStreamConfigs.get(deviceId);
++        }
++        if (configs != null) {
++            mCallback.onStreamConfigurationChanged(deviceId, configs, cableConnectionStatus);
++        }
++    }
++
+     // Handler.Callback implementation
+ 
+     private final Queue<Message> mPendingMessageQueue = new LinkedList<>();
+@@ -194,10 +264,25 @@ final class TvInputHal implements Handler.Callback {
+                     retrieveStreamConfigsLocked(deviceId);
+                     configs = mStreamConfigs.get(deviceId);
+                 }
++                // HY300: el HAL de fabrica solo da el estado del cable en HOTPLUG.
++                if (cableConnectionStatus == Constants.CABLE_CONNECTION_STATUS_UNKNOWN) {
++                    cableConnectionStatus = mHotplugCableStatus.get(deviceId,
++                            cableConnectionStatus);
++                }
+                 mCallback.onStreamConfigurationChanged(deviceId, configs, cableConnectionStatus);
+                 break;
+             }
+ 
++            case EVENT_HOTPLUG: {
++                handleHotplug(msg.arg1, msg.arg2);
++                break;
++            }
++
++            case EVENT_SIGNAL_CHANGE: {
++                handleSignalChange(msg.arg1, (int[]) msg.obj);
++                break;
++            }
++
+             case EVENT_FIRST_FRAME_CAPTURED: {
+                 int deviceId = msg.arg1;
+                 int streamId = msg.arg2;
+diff --git a/services/core/java/com/android/server/tv/TvInputHardwareManager.java b/services/core/java/com/android/server/tv/TvInputHardwareManager.java
+index 83085ccb..3e278f9c 100755
+--- a/services/core/java/com/android/server/tv/TvInputHardwareManager.java
++++ b/services/core/java/com/android/server/tv/TvInputHardwareManager.java
+@@ -86,7 +86,7 @@ class TvInputHardwareManager implements TvInputHal.Callback {
+ 
+     private final Context mContext;
+     private final Listener mListener;
+-    private final TvInputHal mHal = new TvInputHal(this);
++    private final TvInputHal mHal;
+     private final SparseArray<Connection> mConnections = new SparseArray<>();
+     private final List<TvInputHardwareInfo> mHardwareList = new ArrayList<>();
+     private final List<HdmiDeviceInfo> mHdmiDeviceList = new LinkedList<>();
+@@ -123,6 +123,8 @@ class TvInputHardwareManager implements TvInputHal.Callback {
+         mContext = context;
+         mListener = listener;
+         mAudioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
++        // HY300: TvInputHal necesita el contexto para las difusiones TIF.
++        mHal = new TvInputHal(context, this);
+         mHal.init();
+     }
+ 
+diff --git a/services/core/jni/com_android_server_tv_TvInputHal.cpp b/services/core/jni/com_android_server_tv_TvInputHal.cpp
+index a5311f33..29300dfa 100644
+--- a/services/core/jni/com_android_server_tv_TvInputHal.cpp
++++ b/services/core/jni/com_android_server_tv_TvInputHal.cpp
+@@ -56,6 +56,8 @@ static struct {
+     jmethodID deviceUnavailable;
+     jmethodID streamConfigsChanged;
+     jmethodID firstFrameCaptured;
++    jmethodID streamHotplugChanged; // HY300
++    jmethodID streamSignalChanged;  // HY300
+ } gTvInputHalClassInfo;
+ 
+ static struct {
+@@ -263,6 +265,8 @@ public:
+     void onDeviceUnavailable(int deviceId);
+     void onStreamConfigurationsChanged(int deviceId, int cableConnectionStatus);
+     void onCaptured(int deviceId, int streamId, uint32_t seq, bool succeeded);
++    void onHotplug(int deviceId, int state);            // HY300
++    void onSignalChanged(const TvInputEvent& event);    // HY300
+ 
+ private:
+     // Connection between a surface and a stream.
+@@ -387,7 +391,9 @@ int JTvInputHal::addOrUpdateStream(int deviceId, int streamId, const sp<Surface>
+         connection.mStreamType = TV_STREAM_TYPE_INDEPENDENT_VIDEO_SOURCE;
+ 
+         result = Result::UNKNOWN;
+-        const native_handle_t* sidebandStream;
++        // HY300: el HAL de fabrica no devuelve banda lateral; la imagen la dibuja
++        // la aplicacion en la superficie. Como en fabrica, eso no es un error.
++        const native_handle_t* sidebandStream = nullptr;
+         mTvInput->openStream(deviceId, streamId,
+                 [&result, &sidebandStream](Result res, const native_handle_t* handle) {
+                     result = res;
+@@ -395,7 +401,7 @@ int JTvInputHal::addOrUpdateStream(int deviceId, int streamId, const sp<Surface>
+                         if (handle) {
+                             sidebandStream = native_handle_clone(handle);
+                         } else {
+-                            result = Result::UNKNOWN;
++                            ALOGI("HY300: stream opened without sideband handle");
+                         }
+                     }
+                 });
+@@ -556,6 +562,25 @@ void JTvInputHal::onCaptured(int deviceId, int streamId, uint32_t seq, bool succ
+     }
+ }
+ 
++// HY300: avisos del HAL de fabrica. No cierran los streams abiertos.
++void JTvInputHal::onHotplug(int deviceId, int state) {
++    ALOGI("HY300: hotplug device %d state %d", deviceId, state);
++    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    env->CallVoidMethod(mThiz, gTvInputHalClassInfo.streamHotplugChanged, deviceId, state);
++}
++
++void JTvInputHal::onSignalChanged(const TvInputEvent& event) {
++    ALOGI("HY300: signal device %d id %d %dx%d@%d interlace %d", event.deviceInfo.deviceId,
++          event.signalId, event.hSize, event.vSize, event.frameRate,
++          static_cast<int>(event.interlace));
++    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    env->CallVoidMethod(mThiz, gTvInputHalClassInfo.streamSignalChanged,
++                        event.deviceInfo.deviceId, event.signalId, event.frameRate,
++                        static_cast<jint>(event.interlace), event.colorFormat, event.colorSpace,
++                        event.hSize, event.vSize, event.hdrMode,
++                        static_cast<jint>(event.fullRange), static_cast<jint>(event.dviMode));
++}
++
+ JTvInputHal::NotifyHandler::NotifyHandler(JTvInputHal* hal, const TvInputEvent& event) {
+     mHal = hal;
+     mEvent = event;
+@@ -573,6 +598,13 @@ void JTvInputHal::NotifyHandler::handleMessage(const Message& message) {
+             int cableConnectionStatus = static_cast<int>(mEvent.deviceInfo.cableConnectionStatus);
+             mHal->onStreamConfigurationsChanged(mEvent.deviceInfo.deviceId, cableConnectionStatus);
+         } break;
++        case TvInputEventType::SIGNAL_CHANGE: {
++            mHal->onSignalChanged(mEvent);
++        } break;
++        case TvInputEventType::HOTPLUG: {
++            mHal->onHotplug(mEvent.deviceInfo.deviceId,
++                            static_cast<int>(mEvent.deviceInfo.cableConnectionStatus));
++        } break;
+         default:
+             ALOGE("Unrecognizable event");
+     }
+@@ -692,6 +724,12 @@ int register_android_server_tv_TvInputHal(JNIEnv* env) {
+     GET_METHOD_ID(
+             gTvInputHalClassInfo.firstFrameCaptured, clazz,
+             "firstFrameCapturedFromNative", "(II)V");
++    GET_METHOD_ID(
++            gTvInputHalClassInfo.streamHotplugChanged, clazz,
++            "streamHotplugChangedFromNative", "(II)V");
++    GET_METHOD_ID(
++            gTvInputHalClassInfo.streamSignalChanged, clazz,
++            "streamSignalChangedFromNative", "(IIIIIIIIIII)V");
+ 
+     FIND_CLASS(gTvStreamConfigClassInfo.clazz, "android/media/tv/TvStreamConfig");
+     gTvStreamConfigClassInfo.clazz = jclass(env->NewGlobalRef(gTvStreamConfigClassInfo.clazz));

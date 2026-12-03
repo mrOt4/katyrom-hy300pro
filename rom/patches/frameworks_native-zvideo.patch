@@ -1,0 +1,36 @@
+diff --git a/libs/ui/Gralloc2.cpp b/libs/ui/Gralloc2.cpp
+index 040a62b..e32ef5b 100644
+--- a/libs/ui/Gralloc2.cpp
++++ b/libs/ui/Gralloc2.cpp
+@@ -104,6 +104,10 @@ status_t Gralloc2Mapper::validateBufferDescriptorInfo(
+     if (mMapperV2_1 != nullptr) {
+         validUsageBits = validUsageBits | getValid11UsageBits();
+     }
++    // HY300: video decoder buffers keep bit 13, see GraphicBufferAllocator::allocateHelper.
++    if (descriptorInfo->usage & static_cast<uint64_t>(BufferUsage::VIDEO_DECODER)) {
++        validUsageBits |= 1 << 13;
++    }
+ 
+     if (descriptorInfo->usage & ~validUsageBits) {
+         ALOGE("buffer descriptor contains invalid usage bits 0x%" PRIx64,
+diff --git a/libs/ui/GraphicBufferAllocator.cpp b/libs/ui/GraphicBufferAllocator.cpp
+index 3f958ba..a0f2e7b 100644
+--- a/libs/ui/GraphicBufferAllocator.cpp
++++ b/libs/ui/GraphicBufferAllocator.cpp
+@@ -133,7 +133,15 @@ status_t GraphicBufferAllocator::allocateHelper(uint32_t width, uint32_t height,
+     }
+ 
+     // TODO(b/72323293, b/72703005): Remove these invalid bits from callers
+-    usage &= ~static_cast<uint64_t>((1 << 10) | (1 << 13));
++    uint64_t invalidBits = (1 << 10) | (1 << 13);
++    // HY300: the factory gralloc picks the linear layout the video decoder writes only when bit 13
++    // (EXTERNAL_DISP) comes with the texture and composer bits. Buffer import is validated with the
++    // unmodified usage, so dropping it here allocates AFBC and then every import fails.
++    if (usage & static_cast<uint64_t>(
++                        hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER)) {
++        invalidBits &= ~static_cast<uint64_t>(1 << 13);
++    }
++    usage &= ~invalidBits;
+ 
+     status_t error = mAllocator->allocate(requestorName, width, height, format, layerCount, usage,
+                                           1, stride, handle, importBuffer);

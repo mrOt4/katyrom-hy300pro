@@ -1,0 +1,24 @@
+diff --git a/media/codec2/vndk/C2Store.cpp b/media/codec2/vndk/C2Store.cpp
+index 1660c38..830023d 100644
+--- a/media/codec2/vndk/C2Store.cpp
++++ b/media/codec2/vndk/C2Store.cpp
+@@ -32,6 +32,7 @@
+ #include <util/C2InterfaceHelper.h>
+ 
+ #include <dlfcn.h>
++#include <ion/ion.h> // ION_FLAG_CACHED
+ #include <unistd.h> // getpagesize
+ 
+ #include <map>
+@@ -861,6 +862,11 @@ private:
+                     me.set().allocFlags = 0;
+                     me.set().minAlignment = 0;
+ #endif
++                    // HY300: with the factory 5.4 kernel, uncached ION buffers filled by one process
++                    // may reach the other one corrupted. Keep CPU accessed buffers cached.
++                    if (me.get().usage & (C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE)) {
++                        me.set().allocFlags |= ION_FLAG_CACHED;
++                    }
+                     return C2R::Ok();
+                 };
+ 

@@ -1,0 +1,5 @@
+cc_binary {
+    name: "hy300_irmouse",
+    srcs: ["hy300_irmouse.c"],
+    cflags: ["-Wall", "-Werror"],
+}

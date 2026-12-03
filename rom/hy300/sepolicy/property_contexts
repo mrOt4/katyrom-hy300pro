@@ -1,0 +1,4 @@
+persist.display.keystone_        u:object_r:hy300_keystone_prop:s0
+sys.hy300.usbpc                  u:object_r:hy300_usbpc_prop:s0
+persist.sys.finish_burn_hdcpkey  u:object_r:hy300_hdcp_prop:s0
+wfdsink.enable.hdcp              u:object_r:hy300_hdcp_prop:s0

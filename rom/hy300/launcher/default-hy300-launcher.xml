@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ubicacion: solo para mostrar el nombre de la red WiFi en el escritorio. -->
+<exceptions>
+    <exception package="com.gathin.tvhome">
+        <permission name="android.permission.ACCESS_FINE_LOCATION" fixed="false"/>
+    </exception>
+    <!-- VLC: leer fotos y videos de la memoria y del USB. -->
+    <exception package="org.videolan.vlc">
+        <permission name="android.permission.READ_EXTERNAL_STORAGE" fixed="false"/>
+    </exception>
+</exceptions>
